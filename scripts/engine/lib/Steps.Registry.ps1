@@ -312,7 +312,7 @@ $script:PhxRegSettings = @{
     'network-throttling'     = @{ off = @(, @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile', 'NetworkThrottlingIndex', 'DWord', '0xffffffff')) }
 }
 
-$script:PhxNamedSettings = @('pagefile', 'hibernate', 'time-server', 'netbios', 'task-history') + @($script:PhxRegSettings.Keys)
+$script:PhxNamedSettings = @('pagefile', 'hibernate', 'time-server', 'netbios', 'task-history', 'dns-log') + @($script:PhxRegSettings.Keys)
 
 function Invoke-PhxStep_setting {
     param([hashtable]$Step, [hashtable]$Ctx)
@@ -330,6 +330,7 @@ function Invoke-PhxStep_setting {
                 'time-server' { Invoke-PhxSettingTimeServer $Ctx $sid $value }
                 'netbios' { Invoke-PhxSettingNetbios $Ctx $sid $value }
                 'task-history' { Invoke-PhxSettingTaskHistory $Ctx $sid $value }
+                'dns-log' { Invoke-PhxSettingDnsLog $Ctx $sid $value }
                 default {
                     if (-not $script:PhxRegSettings.ContainsKey($name)) { throw "Unknown setting '$name'. Known: $($script:PhxNamedSettings -join ', ')" }
                     $def = $script:PhxRegSettings[$name]
@@ -393,14 +394,35 @@ function Invoke-PhxSettingNetbios([hashtable]$Ctx, [string]$StepId, [string]$Val
     }
 }
 
-function Invoke-PhxSettingTaskHistory([hashtable]$Ctx, [string]$StepId, [string]$Value) {
-    if ($Value -ne 'on') { throw "task-history supports only 'on'" }
-    $log = 'Microsoft-Windows-TaskScheduler/Operational'
-    $out = & wevtutil.exe gl $log 2>&1
-    $cur = if (($out | Out-String) -match 'enabled:\s*true') { 'on' } elseif (($out | Out-String) -match 'enabled:\s*false') { 'off' } else { '(unknown)' }
-    Invoke-PhxChange -Ctx $Ctx -Step $StepId -Key 'task-history' -Current $cur -Target 'on' -AtTarget:($cur -eq 'on') -Do {
-        Add-PhxSnapshotRecord commands ([ordered]@{ label = 'task-history'; undo = "wevtutil sl $log /e:false" })
-        $o = & wevtutil.exe sl $log /e:true 2>&1
+# Turns on one Windows event log (wevtutil), optionally growing it to at least $MaxBytes.
+# The undo turns it off again and puts the old size back.
+function Invoke-PhxEventLogOn([hashtable]$Ctx, [string]$StepId, [string]$Key, [string]$Log, [long]$MaxBytes = 0) {
+    $out = (& wevtutil.exe gl $Log 2>&1) | Out-String
+    $on = if ($out -match 'enabled:\s*true') { $true } elseif ($out -match 'enabled:\s*false') { $false } else { $null }
+    $size = if ($out -match 'maxSize:\s*(\d+)') { [long]$Matches[1] } else { 0L }
+    $bigEnough = $MaxBytes -le 0 -or $size -ge $MaxBytes
+    $cur = if ($null -eq $on) { '(unknown)' } elseif (-not $on) { 'off' } elseif ($bigEnough) { 'on' } else { "on, $([math]::Round($size / 1MB)) MB" }
+    $target = if ($MaxBytes -gt 0) { "on, $([math]::Round($MaxBytes / 1MB)) MB" } else { 'on' }
+    if ($cur -eq 'on' -and $MaxBytes -gt 0) { $cur = $target }
+    Invoke-PhxChange -Ctx $Ctx -Step $StepId -Key $Key -Current $cur -Target $target -AtTarget:($on -eq $true -and $bigEnough) -Do {
+        $undo = if ($on -eq $true) { '' } else { "wevtutil sl $Log /e:false" }
+        if (-not $bigEnough -and $size -gt 0) { $undo = ("$undo; wevtutil sl $Log /ms:$size").TrimStart('; ') }
+        if ($undo) { Add-PhxSnapshotRecord commands ([ordered]@{ label = $Key; undo = $undo }) }
+        $wargs = @('sl', $Log, '/e:true')
+        if (-not $bigEnough) { $wargs += "/ms:$MaxBytes" }
+        $o = & wevtutil.exe @wargs 2>&1
         if ($LASTEXITCODE -ne 0) { throw "wevtutil: $o" }
     }
+}
+
+function Invoke-PhxSettingTaskHistory([hashtable]$Ctx, [string]$StepId, [string]$Value) {
+    if ($Value -ne 'on') { throw "task-history supports only 'on'" }
+    Invoke-PhxEventLogOn $Ctx $StepId 'task-history' 'Microsoft-Windows-TaskScheduler/Operational'
+}
+
+# Every name this PC looks up, with the program that asked: Event Viewer, Applications and
+# Services Logs, Microsoft, Windows, DNS Client Events, Operational. Kept to 64 MB.
+function Invoke-PhxSettingDnsLog([hashtable]$Ctx, [string]$StepId, [string]$Value) {
+    if ($Value -ne 'on') { throw "dns-log supports only 'on'" }
+    Invoke-PhxEventLogOn $Ctx $StepId 'dns-log' 'Microsoft-Windows-DNS-Client/Operational' 67108864
 }

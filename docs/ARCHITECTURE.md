@@ -170,7 +170,8 @@ shown below), `why`, `risk`, `enabled`.
 `remote-assistance: off`, `remote-desktop: off`, `device-install-from-wu: off`,
 `uac: always-notify`, `time-server: <host>`, `llmnr: off`, `netbios: off`,
 `activity-history: off`, `search-web: off`, `cross-device-share: off`,
-`game-dvr: off`, `network-throttling: off`, `task-history: on`.
+`game-dvr: off`, `network-throttling: off`, `task-history: on`,
+`dns-log: on` (DNS client log, 64 MB).
 
 ## Engine CLI
 

@@ -14,6 +14,7 @@
         { "setting": "llmnr", "value": "off" },
         { "setting": "netbios", "value": "off" },
         { "setting": "task-history", "value": "on" },
+        { "setting": "dns-log", "value": "on" },
         { "setting": "network-throttling", "value": "off" },
         { "setting": "search-web", "value": "off" }
       ] },

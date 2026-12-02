@@ -138,6 +138,8 @@ Check ([bool]($changes | Where-Object { $_.step -eq 't.manual' })) 'plan: manual
 Check ([bool]($changes | Where-Object { $_.step -eq 't.choco' -and $_.key -eq 'app:git' })) 'plan: choco apps from config planned'
 Check ([bool]($changes | Where-Object { $_.step -eq 't.features' })) 'plan: features evaluated'
 Check ([bool]($changes | Where-Object { $_.step -eq 't.settings' -and $_.key -eq 'pagefile' })) 'plan: pagefile setting evaluated'
+$dnsLog = @($changes | Where-Object { $_.step -eq 't.settings' -and $_.key -eq 'dns-log' })
+Check ($dnsLog.Count -eq 1 -and $dnsLog[0].target -eq 'on, 64 MB') 'plan: dns-log setting evaluated, target on at 64 MB'
 Check ([bool]($changes | Where-Object { $_.step -eq 't.firewall' })) 'plan: firewall evaluated'
 Check ($plan.totals.steps -eq @($plan.steps).Count) 'plan: totals add up'
 foreach ($s in @($plan.steps)) { if ($s.status -eq 'fail') { Write-Host "    note: $($s.id) reported fail in plan: $($s.msg)" -ForegroundColor Yellow } }

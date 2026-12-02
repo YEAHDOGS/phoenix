@@ -84,6 +84,12 @@
           "value": "on",
           "why": "Turns on Task Scheduler history so you can see what runs and when.",
           "risk": "safe"
+        },
+        {
+          "setting": "dns-log",
+          "value": "on",
+          "why": "Turns on the DNS client log (64 MB): every name this PC looks up, and which program asked. Shows what phones home.",
+          "risk": "safe"
         }
       ]
     },
