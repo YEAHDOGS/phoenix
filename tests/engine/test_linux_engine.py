@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.dirname(os.path.dirname(HERE))
 ENGINE = os.path.join(KIT, "scripts", "engine", "phoenix.py")
 FAKE = os.path.join(HERE, "fake_adb.py")
+sys.path.insert(0, os.path.join(KIT, "scripts", "engine"))
 
 PROPS = {"ro.product.model": "Fake G", "ro.product.manufacturer": "phoenix", "ro.product.device": "fakeg",
          "ro.build.version.release": "16", "ro.build.version.sdk": "36"}
@@ -262,6 +263,33 @@ class Backup(Bench):
         self.assertIn("closed to USB", self.refused("backup-run", {"serial": "ONE123", "dest": os.path.join(self.tmp, "x"), "folders": ["Android/data"]}))
         self.assertIn("not a folder", self.refused("backup-run", {"serial": "ONE123", "dest": os.path.join(self.tmp, "y"), "folders": ["../data"]}))
 
+    def test_a_folder_that_is_not_there_is_refused(self):
+        self.assertIn("no folder /sdcard/Documnets", self.refused("backup-run", {"serial": "ONE123", "dest": os.path.join(self.tmp, "z"), "folders": ["Documnets"]}))
+        self.assertIn("no folder", self.refused("backup-plan", {"serial": "ONE123", "folders": ["Documnets"]}))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "z", "manifest.json")))
+
+    def test_a_folder_the_phone_will_not_list_leaves_the_set_incomplete(self):
+        self.flag("ONE123", unreadable=["/sdcard/Documents/notes"])
+        plan = self.ok("backup-plan", {"serial": "ONE123"})
+        self.assertEqual([u["source"] for u in plan["unread"]], ["/sdcard/Documents"])
+        dest, done = self.backup()
+        self.assertFalse(done["complete"], "a folder that could not be listed is not a complete set")
+        self.assertEqual([f["source"] for f in done["failed"]], ["/sdcard/Documents"])
+        self.assertIn("Permission denied", done["failed"][0]["why"])
+        self.assertFalse(self.manifest(dest)["complete"])
+        self.assertIn("files/storage/DCIM/Camera/IMG_0001.jpg", self.tree(dest), "the rest is still taken")
+        # Asked for by name, the same.
+        dest, done = self.backup("named", parts=["storage"], folders=["Documents"])
+        self.assertFalse(done["complete"])
+
+    def test_only_android_package_names_are_taken(self):
+        apps = json.loads(read(self.phone("ONE123", "installed.json")))
+        for odd in ("..", "nodots", "com..x", "1com.x"):
+            apps.append({"package": odd, "versionName": "1", "versionCode": 1, "installer": "", "apks": ["/data/app/org.notes/base.apk"]})
+        self.put("ONE123", "installed.json", json.dumps(apps).encode())
+        plan = self.ok("backup-plan", {"serial": "ONE123", "parts": ["apps"]})
+        self.assertEqual(plan["parts"]["apps"]["packages"], ["com.game", "org.notes"])
+
     def test_a_file_damaged_on_the_way_is_fetched_again(self):
         self.flag("ONE123", corruptOnce=["/sdcard/Download/statement.pdf"])
         dest, done = self.backup()
@@ -277,7 +305,10 @@ class Backup(Bench):
         m = self.manifest(dest)
         self.assertFalse(m["complete"])
         self.assertNotIn("/sdcard/Download/statement.pdf", [f["source"] for f in m["files"]])
-        self.assertTrue(self.ok("backup-verify", {"set": dest})["ok"], "what was kept is intact")
+        v = self.ok("backup-verify", {"set": dest})
+        self.assertFalse(v["ok"], "a set with a file left out is not a good set")
+        self.assertFalse(v["complete"])
+        self.assertEqual((v["intact"], v["missingCount"], v["changedCount"], v["extraCount"]), (v["files"], 0, 0, 0), "what was kept is intact")
 
     def test_without_sha256sum_on_the_phone_the_set_says_so(self):
         self.flag("ONE123", noHash=True)
@@ -347,6 +378,14 @@ class Verify(Bench):
         self.assertEqual(v["missing"], ["files/storage/Download/game.apk"])
         self.assertEqual(v["extra"], ["files/storage/planted.exe"])
 
+    def test_an_added_file_alone_makes_a_set_not_good(self):
+        dest, _ = self.backup()
+        with open(os.path.join(dest, "files", "storage", "planted.exe"), "wb") as f:
+            f.write(b"MZ")
+        v = self.ok("backup-verify", {"set": dest})
+        self.assertFalse(v["ok"])
+        self.assertEqual((v["intact"], v["extra"]), (v["files"], ["files/storage/planted.exe"]))
+
     def test_a_manifest_changed_after_the_backup_is_found(self):
         dest, done = self.backup()
         m = self.manifest(dest)
@@ -362,13 +401,26 @@ class Verify(Bench):
         secret = os.path.join(self.tmp, "secret.txt")
         with open(secret, "wb") as f:
             f.write(b"not yours")
-        for bad in ("../secret.txt", "files/../../secret.txt", "/etc/passwd", "files\\..\\x"):
+        storage = next(i for i, f in enumerate(self.manifest(dest)["files"]) if f["part"] == "storage")
+        for bad in ("../secret.txt", "files/../../secret.txt", "/etc/passwd", "files\\..\\x",
+                    "files/abcdefgh../DCIM/Camera/IMG_1.jpg", "files/apps/com.game/base.apk", "files/storage/a/./b.jpg"):
             m = self.manifest(dest)
-            m["files"][0]["path"] = bad
+            m["files"][storage]["path"] = bad
             with open(os.path.join(dest, "manifest.json"), "w") as f:
                 json.dump(m, f)
             self.assertIn("may not", self.refused("backup-verify", {"set": dest}), bad)
             self.assertIn("may not", self.refused("restore-plan", {"set": dest, "target": {"kind": "folder", "path": os.path.join(self.tmp, "out")}}), bad)
+
+
+    def test_a_manifest_may_not_name_odd_apps_or_installers(self):
+        dest, _ = self.backup()
+        for change in ({"package": ".."}, {"package": "nodots"}, {"apks": ["files/storage/Download/game.apk"]},
+                       {"apks": ["files/apps/com.game/missing.apk"]}):
+            m = self.manifest(dest)
+            m["apps"][0].update(change)
+            with open(os.path.join(dest, "manifest.json"), "w") as f:
+                json.dump(m, f)
+            self.assertIn("may not", self.refused("backup-verify", {"set": dest}), change)
 
 
 class RestoreToFolder(Bench):
@@ -411,6 +463,42 @@ class RestoreToFolder(Bench):
         beside = [n for n in os.listdir(os.path.dirname(mine)) if n.startswith("todo (restored ")]
         self.assertEqual(len(beside), 1)
         self.assertEqual(read(os.path.join(os.path.dirname(mine), beside[0])), b"buy milk\n")
+
+    def test_a_link_planted_where_the_copy_is_written_is_not_followed(self):
+        outside = os.path.join(self.tmp, "outside.txt")
+        with open(outside, "wb") as f:
+            f.write(b"not to be touched")
+        notes = os.path.join(self.out, "storage", "Documents", "notes")
+        os.makedirs(notes)
+        os.symlink(outside, os.path.join(notes, "todo.txt.phoenix-part"))
+        done = self.ok("restore-run", {"set": self.set, "target": self.target, "confirm": "RESTORE"})
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(read(outside), b"not to be touched")
+        self.assertEqual(read(os.path.join(notes, "todo.txt")), b"buy milk\n")
+        self.assertFalse(os.path.islink(os.path.join(notes, "todo.txt")))
+        leftovers = [n for _d, _s, names in os.walk(self.out) for n in names if ".phoenix-part-" in n]
+        self.assertEqual(leftovers, [], "no half-written files are left behind")
+
+    def test_a_file_is_put_in_place_only_where_nothing_is(self):
+        from pylib import backup
+        src = os.path.join(self.tmp, "src.txt")
+        with open(src, "wb") as f:
+            f.write(b"from the set")
+        folder = os.path.join(self.tmp, "place")
+        os.makedirs(folder)
+        dst = os.path.join(folder, "a.txt")
+        self.assertIsNone(backup.write_new(src, dst, sha(b"from the set"), 1000000000))
+        self.assertEqual((read(dst), int(os.stat(dst).st_mtime)), (b"from the set", 1000000000))
+        # Something that came to the name after the last look is never replaced.
+        with open(dst, "wb") as f:
+            f.write(b"came meanwhile")
+        self.assertIn("appeared", backup.write_new(src, dst, sha(b"from the set"), None))
+        self.assertEqual(read(dst), b"came meanwhile")
+        # A copy that does not match is not put in place.
+        other = os.path.join(folder, "b.txt")
+        self.assertIn("did not match", backup.write_new(src, other, sha(b"something else"), None))
+        self.assertFalse(os.path.lexists(other))
+        self.assertEqual(sorted(os.listdir(folder)), ["a.txt"], "nothing half-written is left")
 
     def test_a_copy_that_rotted_in_the_set_is_not_restored(self):
         with open(os.path.join(self.set, "files", "storage", "Download", "statement.pdf"), "wb") as f:
@@ -462,6 +550,52 @@ class RestoreToPhone(Bench):
         both = self.ok("restore-run", {"set": self.set, "target": self.target, "confirm": "RESTORE", "conflict": "keep-both"})
         self.assertEqual(both["keptBoth"], 1)
         self.assertEqual(read(mine), b"the phone's own list")
+
+    def test_a_kept_both_copy_is_never_written_over(self):
+        self.put("TWO456", "sdcard/PhoenixRestoreTest/Documents/notes/todo.txt", b"the phone's own list")
+        self.ok("restore-run", {"set": self.set, "target": self.target, "confirm": "RESTORE", "conflict": "keep-both"})
+        notes = self.phone("TWO456", "sdcard/PhoenixRestoreTest/Documents/notes")
+        beside = next(n for n in os.listdir(notes) if n.startswith("todo (restored "))
+        with open(os.path.join(notes, beside), "wb") as f:
+            f.write(b"edited on the phone since")
+        again = self.ok("restore-run", {"set": self.set, "target": self.target, "confirm": "RESTORE", "conflict": "keep-both"})
+        self.assertEqual([f["file"] for f in again["failed"]], ["files/storage/Documents/notes/todo.txt"])
+        self.assertIn("already there", again["failed"][0]["why"])
+        self.assertEqual(read(os.path.join(notes, beside)), b"edited on the phone since")
+
+    def test_a_file_that_comes_after_the_plan_is_not_written_over(self):
+        mine = self.put("TWO456", "sdcard/PhoenixRestoreTest/Documents/notes/todo.txt", b"arrived after the listing")
+        self.flag("TWO456", hideFromFind=["/sdcard/PhoenixRestoreTest/Documents/notes/todo.txt"])
+        done = self.ok("restore-run", {"set": self.set, "target": self.target, "confirm": "RESTORE"})
+        self.assertFalse(done["ok"])
+        self.assertEqual([f["file"] for f in done["failed"]], ["files/storage/Documents/notes/todo.txt"])
+        self.assertEqual(read(mine), b"arrived after the listing")
+
+    def test_names_on_the_phone_are_compared_without_case(self):
+        mine = self.put("TWO456", "sdcard/PhoenixRestoreTest/documents/Notes/TODO.TXT", b"the phone's own list")
+        plan = self.ok("restore-plan", {"set": self.set, "target": self.target})
+        self.assertEqual(plan["conflicts"], 1)
+        self.assertEqual(plan["conflictList"], ["/sdcard/PhoenixRestoreTest/Documents/notes/todo.txt"])
+        done = self.ok("restore-run", {"set": self.set, "target": self.target, "confirm": "RESTORE"})
+        self.assertEqual(done["skipped"], 1)
+        self.assertEqual(read(mine), b"the phone's own list")
+        self.assertFalse(os.path.exists(self.phone("TWO456", "sdcard/PhoenixRestoreTest/Documents/notes/todo.txt")))
+
+    def test_a_manifest_cannot_aim_a_file_elsewhere_on_the_phone(self):
+        photo = self.put("TWO456", "sdcard/DCIM/Camera/IMG_1.jpg", b"the only copy of a photo")
+        m = self.manifest(self.set)
+        bad = "files/abcdefgh../DCIM/Camera/IMG_1.jpg"
+        planted = os.path.join(self.set, *bad.split("/"))
+        os.makedirs(os.path.dirname(planted))
+        with open(planted, "wb") as f:
+            f.write(b"overwritten")
+        m["files"].append({"path": bad, "part": "storage", "source": "/sdcard/x", "size": 11, "mtime": 1, "sha256": sha(b"overwritten"), "verified": "local"})
+        with open(os.path.join(self.set, "manifest.json"), "w") as f:
+            json.dump(m, f)
+        target = dict(self.target, root="/sdcard/Restored")
+        self.assertIn("may not", self.refused("restore-run", {"set": self.set, "target": target, "confirm": "RESTORE"}))
+        self.assertEqual(read(photo), b"the only copy of a photo")
+        self.assertFalse(os.path.exists(self.phone("TWO456", "sdcard/Restored")))
 
     def test_a_copy_damaged_on_the_way_to_the_phone_is_reported(self):
         self.flag("TWO456", corruptPush=["/sdcard/PhoenixRestoreTest/top-level.txt"])

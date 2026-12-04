@@ -33,6 +33,7 @@ Backup-WindowsDevice.ps1); `backup-verify` and a restore into a folder read
 them the same way.
 """
 
+import hashlib
 import os
 import re
 import secrets
@@ -52,7 +53,9 @@ SKIP_PREFIXES = (".trashed-", ".pending-")
 CLOSED = ("Android/data", "Android/obb")
 RECORDS = (("contacts", "content://com.android.contacts/data"), ("sms", "content://sms"), ("calls", "content://call_log/calls"))
 FOLDER = re.compile(r"^[^/\x00-\x1f]+(/[^/\x00-\x1f]+)*$")
-PACKAGE = re.compile(r"^[A-Za-z0-9._]+$")
+# An Android package name: two or more dotted parts, each a letter then letters, digits or _.
+PACKAGE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
+PART_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
 
 def provider_ok(code, out):
     """A content provider answered: rows, or plainly none. Anything else is a refusal."""
@@ -127,6 +130,9 @@ def storage_roots(adb, serial, folders):
                 raise EngineError(f"'{f}' is not a folder on the phone's shared storage.")
             if any(f == c or f.startswith(c + "/") for c in CLOSED):
                 raise EngineError(f"/sdcard/{f} is closed to USB on this version of Android.")
+            # A folder that is not there is a mistake in the asking, not an empty backup.
+            if A.shell(adb, serial, f"test -d {A.q('/sdcard/' + f)}", 30)[0] != 0:
+                raise EngineError(f"There is no folder /sdcard/{f} on the phone.")
         return ["/sdcard/" + f for f in folders], False, skipped
     code, out, err = A.shell(adb, serial, "find /sdcard/ -mindepth 1 -maxdepth 1 -type d 2>/dev/null", 60)
     if code != 0 and not out.strip():
@@ -135,7 +141,8 @@ def storage_roots(adb, serial, folders):
     for line in sorted(l for l in out.split("\n") if l.startswith("/sdcard/")):
         name = line[len("/sdcard/"):].strip("/")
         if name == "Android":
-            roots.append("/sdcard/Android/media")
+            if A.shell(adb, serial, "test -d /sdcard/Android/media", 30)[0] == 0:
+                roots.append("/sdcard/Android/media")
             skipped.extend({"source": "/sdcard/" + c, "why": "closed to USB since Android 11"} for c in CLOSED)
         elif name:
             roots.append("/sdcard/" + name)
@@ -143,14 +150,19 @@ def storage_roots(adb, serial, folders):
 
 
 def list_files(adb, serial, root, depth=""):
-    """Every file under `root` on the phone: (path, size, mtime)."""
-    _, out, _ = A.shell(adb, serial, f"find {A.q(root)}/ {depth}-type f -exec stat -c '%s %Y %n' {{}} + 2>/dev/null", 900)
+    """Every file under `root` on the phone: ([(path, size, mtime)], why). `why` is None
+    when the whole folder was read; otherwise it says what stopped part of it, and the
+    files that could be read are still there."""
+    code, out, err = A.shell(adb, serial, f"find {A.q(root)}/ {depth}-type f -exec stat -c '%s %Y %n' {{}} +", 900)
     files = []
     for line in out.split("\n"):
         m = re.match(r"^(\d+) (\d+) (/.+)$", line)
         if m:
             files.append((m.group(3).replace("//", "/"), int(m.group(1)), int(m.group(2))))
-    return files
+    why = None
+    if code != 0:
+        why = err.strip().split("\n")[0][:200] or f"the phone could not list it all (find ended with {code})"
+    return files, why
 
 
 def left_out(rel):
@@ -178,12 +190,17 @@ def device_hash(adb, serial, path):
 
 
 def storage_listing(adb, serial, folders):
+    """What shared storage holds: (entries, roots, skipped, unread). `unread` names each
+    folder the phone would not list in full; a set that has any is not complete."""
     roots, whole, skipped = storage_roots(adb, serial, folders)
-    entries = []
+    entries, unread = [], []
     listed = [(r, list_files(adb, serial, r)) for r in roots]
     if whole:
         listed.append(("/sdcard", list_files(adb, serial, "/sdcard", "-maxdepth 1 ")))
-    for _root, files in listed:
+    for root, (files, why) in listed:
+        if why:
+            unread.append({"source": root, "why": why})
+            log(f"Could not read all of {root}: {why}", "warn")
         for path, size, mtime in files:
             rel = path[len("/sdcard/"):]
             why = left_out(rel)
@@ -191,7 +208,7 @@ def storage_listing(adb, serial, folders):
                 skipped.append({"source": path, "why": why})
                 continue
             entries.append({"part": "storage", "source": path, "path": "files/storage/" + rel, "size": size, "mtime": mtime})
-    return entries, roots, skipped
+    return entries, roots, skipped, unread
 
 
 def apps_listing(adb, serial):
@@ -225,7 +242,7 @@ def cmd_plan(args):
     parts = wanted_parts(args)
     plan = {"platform": "android", "device": A.describe(adb, serial), "parts": {}, "skipped": []}
     if "storage" in parts:
-        entries, roots, skipped = storage_listing(adb, serial, args.get("folders"))
+        entries, roots, skipped, unread = storage_listing(adb, serial, args.get("folders"))
         by_folder = {}
         for e in entries:
             top = e["path"].split("/")[2] if e["path"].count("/") > 2 else "(top)"
@@ -235,6 +252,7 @@ def cmd_plan(args):
         plan["parts"]["storage"] = {"files": len(entries), "bytes": sum(e["size"] for e in entries), "folders": sorted(by_folder.values(), key=lambda f: -f["bytes"])}
         plan["skipped"] = skipped[:200]
         plan["skippedCount"] = len(skipped)
+        plan["unread"] = unread
     if "apps" in parts:
         apps, entries = apps_listing(adb, serial)
         plan["parts"]["apps"] = {"apps": len(apps), "files": len(entries), "packages": [a["package"] for a in apps]}
@@ -312,7 +330,9 @@ def cmd_run(args):
     entries, skipped, failed, apps, roots = [], [], [], [], []
     if "storage" in parts:
         progress("backup", 0, "Listing the phone's storage")
-        entries, roots, skipped = storage_listing(adb, serial, args.get("folders"))
+        entries, roots, skipped, unread = storage_listing(adb, serial, args.get("folders"))
+        # A folder the phone would not list in full leaves the set incomplete.
+        failed.extend(unread)
     if "apps" in parts:
         progress("backup", 0, "Listing the phone's apps")
         apps, app_entries = apps_listing(adb, serial)
@@ -477,11 +497,28 @@ def load_set(set_dir):
         raise EngineError("The set's manifest is damaged: it is not readable JSON.")
     if m.get("schema") != SCHEMA:
         raise EngineError(f"That is not a Phoenix device backup (schema {m.get('schema')!r}).")
+    paths = set()
     for f in m.get("files", []):
         rel = str(f.get("path", ""))
-        if not rel.startswith("files/") or any(p in ("", ".", "..") for p in rel.split("/")) or "\\" in rel or not re.match(r"^[0-9a-f]{64}$", str(f.get("sha256", ""))):
+        part = str(f.get("part", ""))
+        # Each file lies in its own part's folder: files/<part>/..., and nowhere else.
+        if (not PART_NAME.match(part) or not rel.startswith(f"files/{part}/") or not safe_parts(rel.split("/"))
+                or "\\" in rel or not re.match(r"^[0-9a-f]{64}$", str(f.get("sha256", "")))):
             raise EngineError(f"The set's manifest names a file it may not: {rel!r}.")
+        paths.add(rel)
+    for app in m.get("apps", []):
+        package = str(app.get("package", ""))
+        if not PACKAGE.match(package):
+            raise EngineError(f"The set's manifest names an app it may not: {package!r}.")
+        for apk in app.get("apks", []):
+            if not str(apk).startswith(f"files/apps/{package}/") or apk not in paths:
+                raise EngineError(f"The set's manifest names an installer it may not: {apk!r}.")
     return m
+
+
+def safe_parts(parts):
+    """Path parts that stay where they are put: none empty, none . or .., no NUL."""
+    return bool(parts) and not any(p in ("", ".", "..") or "\x00" in p for p in parts)
 
 
 def in_set(set_dir, rel):
@@ -521,7 +558,10 @@ def cmd_verify(args):
     manifest_ok = not want or want == sha
     return {
         "id": m.get("id"), "platform": m.get("platform"), "device": m.get("device"), "complete": bool(m.get("complete")),
-        "ok": not missing and not changed and manifest_ok, "files": len(files), "intact": checked,
+        # A set is good only when it is whole: every file there and intact, nothing added,
+        # and nothing left out when it was made.
+        "ok": not missing and not changed and not extra and manifest_ok and bool(m.get("complete")),
+        "files": len(files), "intact": checked,
         "missing": missing[:200], "missingCount": len(missing), "changed": changed[:200], "changedCount": len(changed),
         "extra": extra[:200], "extraCount": len(extra), "manifestSha256": sha, "manifestMatches": manifest_ok,
     }
@@ -544,8 +584,61 @@ def stays_inside(root, folder):
     return real == real_root or real.startswith(real_root + os.sep) or (not os.path.lexists(root) and real_root.startswith(real + os.sep))
 
 
+def write_new(src, dst, sha256, mtime):
+    """Copies `src` to `dst`, which must not exist, and never writes through a link: the
+    copy goes into a new file made for it (O_EXCL, O_NOFOLLOW), is checked, and is then
+    put in place with a hard link, which fails rather than replace anything that came to
+    `dst` meanwhile. Returns None when the file is there, or why it is not."""
+    part = f"{dst}.phoenix-part-{secrets.token_hex(4)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(part, flags, 0o644)
+    except OSError as e:
+        return f"a file to write into could not be made: {e.strerror}"
+    try:
+        h = hashlib.sha256()
+        with open(src, "rb") as source:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view):]
+        os.fsync(fd)
+        if h.hexdigest() != sha256:
+            return "the written copy did not match"
+        if mtime:
+            os.utime(fd, (mtime, mtime))
+        try:
+            os.link(part, dst, follow_symlinks=False)
+        except FileExistsError:
+            return "something appeared there since the plan"
+        except OSError as e:
+            return f"it could not be put in place: {e.strerror}"
+        mine = os.fstat(fd)
+        placed = os.lstat(dst)
+        if (placed.st_dev, placed.st_ino) != (mine.st_dev, mine.st_ino):
+            # The file made for the copy was swapped while it was written: what was linked
+            # is not ours, and it was linked to a name that was free, so it is taken away.
+            os.unlink(dst)
+            return "the file it was written into was changed by something else"
+        return None
+    except OSError as e:
+        return f"it could not be written: {e.strerror}"
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+
+
 def beside(name, set_id):
     stem, ext = os.path.splitext(name)
+    # The id comes from the manifest; in a name it may not carry a slash or anything odd.
+    set_id = re.sub(r"[^A-Za-z0-9._-]", "-", str(set_id or "")).strip(".") or "set"
     return f"{stem} (restored {set_id}){ext}"
 
 
@@ -610,20 +703,29 @@ def plan_folder(set_dir, m, target, parts):
 
 def plan_android(adb, serial, m, target, parts):
     root = target["root"]
+    # Android's shared storage does not tell IMG.jpg from img.jpg, so neither does the plan:
+    # names are compared in lower case, and the phone's own spelling is the one hashed.
     there = {}
     _, out, _ = A.shell(adb, serial, f"find {A.q(root)}/ -type f -exec stat -c '%s %n' {{}} + 2>/dev/null", 900)
     for line in out.split("\n"):
         hit = re.match(r"^(\d+) (/.+)$", line)
         if hit:
-            there[hit.group(2).replace("//", "/")] = int(hit.group(1))
+            path = hit.group(2).replace("//", "/")
+            there[path.lower()] = (int(hit.group(1)), path)
     rows = []
     for f in m.get("files", []):
         if f["part"] != "storage" or "storage" not in parts:
             continue
-        dst = root + "/" + f["path"][len("files/storage/"):]
+        # load_set has checked the path is files/storage/...; what follows is checked again
+        # here, because it becomes a place on the phone.
+        rel = f["path"].split("/")[2:]
+        if not f["path"].startswith("files/storage/") or not safe_parts(rel):
+            raise EngineError(f"The set's manifest names a file it may not: {f['path']!r}.")
+        dst = root + "/" + "/".join(rel)
         state = "new"
-        if dst in there:
-            state = "same" if there[dst] == f["size"] and device_hash(adb, serial, dst) == f["sha256"] else "conflict"
+        if dst.lower() in there:
+            size, actual = there[dst.lower()]
+            state = "same" if size == f["size"] and device_hash(adb, serial, actual) == f["sha256"] else "conflict"
         rows.append({"file": f, "to": dst, "state": state})
     apps = []
     if "apps" in parts:
@@ -696,16 +798,16 @@ def restore(args, apply):
                 why = "something appeared there since the plan"
             else:
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                part = dst + ".phoenix-part"
-                shutil.copyfile(src, part)
-                if util.sha256_file(part)[0] != f["sha256"]:
-                    os.remove(part)
-                    why = "the written copy did not match"
-                else:
-                    if f.get("mtime"):
-                        os.utime(part, (f["mtime"], f["mtime"]))
-                    os.rename(part, dst)
+                why = write_new(src, dst, f["sha256"], f.get("mtime"))
         else:
+            # adb push writes over whatever is there, so the phone is asked again right
+            # before each file: the plan may be minutes old, and a kept-both name may be taken.
+            there, _, _ = A.shell(adb, serial, f"test -e {A.q(dst)}", 30)
+            if there == 0:
+                why = "something is already there on the phone"
+            elif there != 1:
+                why = "the phone did not say whether something is already there"
+        if why is None and target["kind"] == "android":
             code, said, err = A.run(adb, ["-s", serial, "push", src, dst], max(600, int(f["size"] / (1024 * 1024)) + 600))
             if code != 0:
                 why = (said + err).strip().split("\n")[-1][:200] or "adb push failed"

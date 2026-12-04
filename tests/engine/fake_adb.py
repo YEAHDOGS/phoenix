@@ -22,6 +22,8 @@ already there. Flags (per phone) make it misbehave on purpose:
     "corruptOnce": ["/sdcard/x"] the first pull of x arrives damaged
     "corruptAlways": [...]       every pull of x arrives damaged
     "corruptPush": [...]         a push to x lands damaged
+    "hideFromFind": [...]        find does not list x, as if it came after the listing
+    "unreadable": ["/sdcard/d"]  find may not go into folder d: it says so and fails
 """
 
 import json
@@ -144,9 +146,19 @@ class Phone:
         real = re.sub(r"(?<![\w.-])/(sdcard|data/app)(?=[/'\"\s]|$)", lambda m: self.root + "/" + m.group(1), cmd)
         p = subprocess.run(["/bin/sh", "-c", real], capture_output=True)
         text = p.stdout.decode("utf-8", "replace").replace(self.root + "/", "/")
+        code = p.returncode
+        sys.stderr.write(p.stderr.decode("utf-8", "replace").replace(self.root + "/", "/"))
         closed = [c + "/" for c in CLOSED]
-        text = "".join(line for line in text.splitlines(True) if not any(c in line.replace("//", "/") for c in closed))
-        out(text, p.returncode)
+        lines = [line for line in text.splitlines(True) if not any(c in line.replace("//", "/") for c in closed)]
+        if cmd.lstrip().startswith("find"):
+            hidden = self.flags.get("hideFromFind", [])
+            lines = [line for line in lines if not any(line.rstrip("\n").replace("//", "/").endswith(" " + h) for h in hidden)]
+            for u in self.flags.get("unreadable", []):
+                if any(u + "/" in line.replace("//", "/") for line in lines):
+                    lines = [line for line in lines if u + "/" not in line.replace("//", "/")]
+                    sys.stderr.write(f"find: '{u}': Permission denied\n")
+                    code = 1
+        out("".join(lines), code)
 
     # --- adb's own file calls ---
 
